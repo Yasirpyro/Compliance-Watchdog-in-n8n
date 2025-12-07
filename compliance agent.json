@@ -1,0 +1,347 @@
+{
+  "name": "Subcontractor Compliance Watchdog (AI Agent)",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Subcontractor Compliance Upload",
+        "formDescription": "Submit your Certificate of Insurance (PDF or image).",
+        "fields": {
+          "values": [
+            {
+              "label": "Contractor Name",
+              "name": "contractor_name",
+              "type": "string",
+              "required": true
+            },
+            {
+              "label": "Contractor Email",
+              "name": "contractor_email",
+              "type": "string",
+              "required": true
+            },
+            {
+              "label": "Certificate",
+              "name": "certificate",
+              "type": "file",
+              "required": true,
+              "accept": "application/pdf,image/*"
+            }
+          ]
+        },
+        "responseMode": "lastNode"
+      },
+      "id": "FormTrigger",
+      "name": "Form Trigger",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 1,
+      "position": [
+        -760,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "agentName": "Gemini Extraction Agent",
+        "systemInstruction": "You are an information extraction agent. Output ONLY strict JSON. Do not add commentary.",
+        "chatModel": {
+          "modelType": "googleGemini",
+          "modelName": "gemini-1.5-flash",
+          "temperature": 0,
+          "maxOutputTokens": 1024,
+          "credentialType": "genericApiKey",
+          "apiKey": "={{$env.GOOGLE_API_KEY}}"
+        },
+        "messages": [
+          {
+            "role": "user",
+            "text": "Analyze the attached document. Extract the 'Expiration Date', 'Policy Number', and 'Insured Name'. Return ONLY this JSON:\\n\\n{\\n  \"expiration_date\": \"YYYY-MM-DD\",\\n  \"policy_number\": \"<string or empty>\",\\n  \"insured_name\": \"<string or empty>\"\\n}\\n\\nRules:\\n- Date must be normalized to YYYY-MM-DD.\\n- If a value is missing, use an empty string.\\n- Do not include any other keys or text."
+          }
+        ],
+        "files": [
+          {
+            "binaryPropertyName": "certificate",
+            "mimeType": "={{$binary.certificate.mimeType || 'application/pdf'}}"
+          }
+        ]
+      },
+      "id": "AIAgent",
+      "name": "AI Agent",
+      "type": "n8n-nodes-base.aiAgent",
+      "typeVersion": 1,
+      "position": [
+        -430,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "language": "JavaScript",
+        "jsCode": "const raw = items[0].json;\\nconst possibleText = raw.text || raw.response || raw.output || raw.answer || JSON.stringify(raw);\\nfunction extractJson(str){\\n  if(!str) return {};\\n  try { return JSON.parse(str); } catch {}\\n  const match = str.match(/\\{[\\s\\S]*\\}/);\\n  if(match){ try { return JSON.parse(match[0]); } catch {} }\\n  return {};\\n}\\nconst parsed = extractJson(possibleText);\\nconst formData = $item(0).$node['Form Trigger'].json;\\nconst insured_name = parsed.insured_name || formData.contractor_name || '';\\nconst policy_number = parsed.policy_number || '';\\nlet expiration_date = parsed.expiration_date || '';\\nfunction toYMD(d){ if(!d) return ''; const dt = new Date(d); if(!isFinite(dt)) return ''; const y=dt.getUTCFullYear(); const m=String(dt.getUTCMonth()+1).padStart(2,'0'); const da=String(dt.getUTCDate()).padStart(2,'0'); return `${y}-${m}-${da}`;}\\nexpiration_date = toYMD(expiration_date);\\nconst today = new Date();\\nconst todayYMD = toYMD(today);\\nconst is_valid = expiration_date && (new Date(expiration_date) >= new Date(todayYMD));\\nreturn [{ json: { contractor_name: formData.contractor_name, contractor_email: formData.contractor_email, insured_name, policy_number, expiration_date, is_valid, model_raw: possibleText } }];"
+      },
+      "id": "ParseValidate",
+      "name": "Parse & Validate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -120,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.is_valid}}",
+              "operation": "isTrue"
+            }
+          ]
+        }
+      },
+      "id": "IfValid",
+      "name": "If Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        160,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "keepOnlySet": true,
+        "values": {
+          "string": [
+            { "name": "Name", "value": "={{$json.insured_name || $json.contractor_name}}" },
+            { "name": "Policy #", "value": "={{$json.policy_number}}" },
+            { "name": "Status", "value": "Active" },
+            { "name": "Expiration Date", "value": "={{$json.expiration_date}}" }
+          ]
+        }
+      },
+      "id": "SetActiveRow",
+      "name": "Set Row (Active)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 2,
+      "position": [
+        450,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "keepOnlySet": true,
+        "values": {
+          "string": [
+            { "name": "Name", "value": "={{$json.insured_name || $json.contractor_name}}" },
+            { "name": "Policy #", "value": "={{$json.policy_number}}" },
+            { "name": "Status", "value": "REJECTED" },
+            { "name": "Expiration Date", "value": "={{$json.expiration_date}}" }
+          ]
+        }
+      },
+      "id": "SetRejectedRow",
+      "name": "Set Row (Rejected)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 2,
+      "position": [
+        450,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "YOUR_SPREADSHEET_ID",
+        "sheetName": "Log",
+        "options": {
+          "useHeaderRow": true,
+          "addAllFields": true,
+          "valueInputMode": "RAW"
+        }
+      },
+      "id": "GSActive",
+      "name": "Append row in sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 6,
+      "position": [
+        740,
+        120
+      ],
+      "credentials": {
+        "googleSheetsOAuth2": {
+          "name": "YOUR_GOOGLE_SHEETS_CREDENTIAL_NAME"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "YOUR_SPREADSHEET_ID",
+        "sheetName": "Log",
+        "options": {
+          "useHeaderRow": true,
+          "addAllFields": true,
+          "valueInputMode": "RAW"
+        }
+      },
+      "id": "GSRejected",
+      "name": "Append row in sheet1",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 6,
+      "position": [
+        740,
+        400
+      ],
+      "credentials": {
+        "googleSheetsOAuth2": {
+          "name": "YOUR_GOOGLE_SHEETS_CREDENTIAL_NAME"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "toList": "={{$json.contractor_email}}",
+        "subject": "Compliance Verified – Approved to Start Work",
+        "message": "={{`Hello ${$json.contractor_name || 'Contractor'},\\n\\nYour insurance is verified as active.\\n\\nPolicy #: ${$json.policy_number || 'N/A'}\\nExpiration Date: ${$json.expiration_date || 'N/A'}\\n\\nYou are approved to start work.\\n\\nThank you.`}}"
+      },
+      "id": "GmailApproved",
+      "name": "Send a message",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 3,
+      "position": [
+        1030,
+        120
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "name": "YOUR_GMAIL_CREDENTIAL_NAME"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "toList": "={{$json.contractor_email}}",
+        "subject": "URGENT: Your insurance has expired",
+        "message": "={{`Hello ${$json.contractor_name || 'Contractor'},\\n\\nURGENT: Our system detected your insurance is expired.\\n\\nPolicy #: ${$json.policy_number || 'N/A'}\\nExpiration Date: ${$json.expiration_date || 'N/A'}\\n\\nPlease upload a renewed certificate immediately via the compliance form.\\n\\nThank you.`}}"
+      },
+      "id": "GmailRejected",
+      "name": "Send a message1",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 3,
+      "position": [
+        1030,
+        400
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "name": "YOUR_GMAIL_CREDENTIAL_NAME"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Form Trigger": {
+      "main": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent": {
+      "main": [
+        [
+          {
+            "node": "Parse & Validate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Validate": {
+      "main": [
+        [
+          {
+            "node": "If Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Valid?": {
+      "main": [
+        [
+          {
+            "node": "Set Row (Active)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Set Row (Rejected)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Row (Active)": {
+      "main": [
+        [
+          {
+            "node": "Append row in sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Row (Rejected)": {
+      "main": [
+        [
+          {
+            "node": "Append row in sheet1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append row in sheet": {
+      "main": [
+        [
+          {
+            "node": "Send a message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append row in sheet1": {
+      "main": [
+        [
+          {
+            "node": "Send a message1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
